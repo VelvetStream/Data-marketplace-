@@ -1,0 +1,184 @@
+import os
+import math
+import uuid
+import logging
+from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, status, Depends, BackgroundTasks
+
+# Setup Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("WeatherMarketplace")
+
+app = FastAPI(
+    title="Decentralized Environmental Data Clearinghouse",
+    version="1.0.0",
+    description="High-Throughput Weather Data Aggregator with Native Keeta Fiat Settlement"
+)
+
+# ==========================================
+# 1. DATABASE & MEMORY SIMULATION (MOCK)
+# ==========================================
+# In production, replace these dicts with PostgreSQL (PostGIS) and Redis
+NODES_DB: Dict[str, dict] = {
+    "NODE_WUI_CA_001": {
+        "node_id": "NODE_WUI_CA_001",
+        "tier": 2, # Wildfire / Environmental Node
+        "hardware_signature": "0x4e61b7f2b9048",
+        "lat": 34.0522,
+        "lon": -118.2437,
+        "keeta_anchor_id": "ANCHOR_USER_ROUTING_9999",
+        "reputation": 0.98
+    },
+    "NODE_WUI_CA_002": {
+        "node_id": "NODE_WUI_CA_002",
+        "tier": 2,
+        "hardware_signature": "0x5a11c8d3e9159",
+        "lat": 34.0528, # Very close to Node 001 for neighbor consensus simulation
+        "lon": -118.2445,
+        "keeta_anchor_id": "ANCHOR_USER_ROUTING_8888",
+        "reputation": 0.95
+    }
+}
+
+BOUNTIES_DB: Dict[str, dict] = {
+    "BOUNTY_ZONE_LA_FIRE": {
+        "bounty_id": "BOUNTY_ZONE_LA_FIRE",
+        "lat": 34.05,
+        "lon": -118.24,
+        "radius_km": 10.0,
+        "multiplier": 5.0 # 5x payout for wildfire crisis zone data
+    }
+}
+
+TELEMETRY_LEDGER: List[dict] = []
+
+# ==========================================
+# 2. PYDANTIC SCHEMAS (DATA VALIDATION)
+# ==========================================
+class LocationModel(BaseModel):
+    lat: float = Field(..., ge=-90, le=90, description="Latitude")
+    lon: float = Field(..., ge=-180, le=180, description="Longitude")
+    alt_meters: Optional[float] = 0.0
+
+class TelemetryData(BaseModel):
+    ambient_temperature_c: float
+    relative_humidity_pct: float = Field(..., ge=0, le=100)
+    barometric_pressure_hpa: float
+    particulate_matter_pm25: Optional[float] = None
+    wind_speed_mps: Optional[float] = None
+
+class IngestionPayload(BaseModel):
+    node_id: str
+    hardware_signature: str
+    timestamp: str
+    location: LocationModel
+    telemetry: TelemetryData
+
+# ==========================================
+# 3. CORE LOGIC ENGINES (VALIDATION & MATH)
+# ==========================================
+class GeospatialEngine:
+    @staticmethod
+    def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        """Calculates distance between two coordinates in kilometers."""
+        R = 6371.0
+        dlat = math.radians(lat2 - lat1)
+        dlon = math.radians(lon2 - lon1)
+        a = (math.sin(dlat / 2) ** 2 + 
+             math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2)
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        return R * c
+
+    @staticmethod
+    def get_neighbors(lat: float, lon: float, current_node_id: str, radius_km: float = 5.0) -> List[dict]:
+        """Finds all active adjacent nodes within a specific kilometer grid."""
+        neighbors = []
+        for node_id, node in NODES_DB.items():
+            if node_id == current_node_id:
+                continue
+            distance = GeospatialEngine.haversine_distance(lat, lon, node["lat"], node["lon"])
+            if distance <= radius_km:
+                neighbors.append(node)
+        return neighbors
+
+class ConsensusEngine:
+    @staticmethod
+    def verify_data_packet(payload: IngestionPayload, neighbors: List[dict]) -> float:
+        """
+        Calculates a data validation quality score (0.0 to 1.0).
+        If there are no adjacent nodes, defaults to base reputation.
+        If neighbors exist, drops score if data drifts significantly from spatial consensus.
+        """
+        if not neighbors:
+            return NODES_DB[payload.node_id]["reputation"]
+        
+        # Real consensus uses historical time series tables. Simulating spatial average here:
+        # Pulling mock current data from latest telemetry for simplicity
+        neighbor_temps = [
+            t["telemetry"]["ambient_temperature_c"] 
+            for t in TELEMETRY_LEDGER 
+            if t["node_id"] in [n["node_id"] for n in neighbors]
+        ]
+        
+        if not neighbor_temps:
+            return NODES_DB[payload.node_id]["reputation"]
+            
+        avg_neighbor_temp = sum(neighbor_temps) / len(neighbor_temps)
+        temp_drift = abs(payload.telemetry.ambient_temperature_c - avg_neighbor_temp)
+        
+        # Strict structural bound: if temperature drifts by > 5 degrees C from neighbors, flag data as corrupted
+        if temp_drift > 5.0:
+            logger.warning(f"Spatial consensus failure for {payload.node_id}. Drifted by {temp_drift}C")
+            return 0.0
+            
+        return max(0.1, 1.0 - (temp_drift / 5.0))
+
+class FinancialEngine:
+    BASE_TIER_RATES = {1: 0.01, 2: 0.05, 3: 0.50} # Payout in fiat USD cents per valid packet
+
+    @staticmethod
+    def calculate_payout(tier: int, quality_score: float, lat: float, lon: float) -> float:
+        """Computes the final fiat currency payout using dynamic impact multipliers."""
+        base_rate = FinancialEngine.BASE_TIER_RATES.get(tier, 0.01)
+        multiplier = 1.0
+        
+        # Check if node lies inside an active high-value bounty coordinate
+        for bounty_id, bounty in BOUNTIES_DB.items():
+            dist = GeospatialEngine.haversine_distance(lat, lon, bounty["lat"], bounty["lon"])
+            if dist  0.1: # Max 100 meters allowable drift for static profiles
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hardware coordinate drift bounds exceeded. Verification failed."
+        )
+
+    # 3. Flow B: Spatial Consensus Optimization Engine
+    neighbors = GeospatialEngine.get_neighbors(payload.location.lat, payload.location.lon, payload.node_id)
+    quality_score = ConsensusEngine.verify_data_packet(payload, neighbors)
+    
+    if quality_score == 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Data rejected due to spatial consensus variance anomaly."
+        )
+
+    # 4. Calculation of Financial Earnings
+    payout_usd = FinancialEngine.calculate_payout(
+        node_metadata["tier"], quality_score, payload.location.lat, payload.location.lon
+    )
+
+    # 5. Commit Normalized Record to Market Data Streams
+    market_packet = {
+        "transaction_id": str(uuid.uuid4()),
+        "node_id": payload.node_id,
+        "normalized_timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": payload.telemetry.dict(),
+        "quality_score": round(quality_score, 4),
+        "payout_settled_usd": payout_usd
+    }
+    TELEMETRY_LEDGER.append(market_packet)
+
+    # 6. Flow D: Asynchronous Settlement via Keeta Rails
+    background_tasks.add_task(
+        KeetaPaymentGateway.trigger_fiat_ach_push,
